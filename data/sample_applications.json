@@ -1,0 +1,62 @@
+[
+  {
+    "applicant_id": "APP-000001",
+    "age": 35,
+    "annual_income": 95000,
+    "employment_type": "salaried",
+    "credit_score": 760,
+    "loan_amount": 220000,
+    "loan_tenure_months": 120,
+    "existing_liabilities": 400,
+    "location": "Austin, TX",
+    "expected_outcome": "Approved"
+  },
+  {
+    "applicant_id": "APP-000002",
+    "age": 28,
+    "annual_income": 30000,
+    "employment_type": "contract",
+    "credit_score": 575,
+    "loan_amount": 250000,
+    "loan_tenure_months": 360,
+    "existing_liabilities": 1500,
+    "location": "Detroit, MI",
+    "expected_outcome": "Rejected"
+  },
+  {
+    "applicant_id": "APP-000003",
+    "age": 42,
+    "annual_income": 65000,
+    "employment_type": "self_employed",
+    "credit_score": 670,
+    "loan_amount": 180000,
+    "loan_tenure_months": 180,
+    "existing_liabilities": 900,
+    "location": "Denver, CO",
+    "expected_outcome": "Requires Manual Review"
+  },
+  {
+    "applicant_id": "APP-000004",
+    "age": 55,
+    "annual_income": 120000,
+    "employment_type": "salaried",
+    "credit_score": 810,
+    "loan_amount": 350000,
+    "loan_tenure_months": 240,
+    "existing_liabilities": 200,
+    "location": "San Francisco, CA",
+    "expected_outcome": "Approved"
+  },
+  {
+    "applicant_id": "APP-000005",
+    "age": 23,
+    "annual_income": 22000,
+    "employment_type": "unemployed",
+    "credit_score": 440,
+    "loan_amount": 80000,
+    "loan_tenure_months": 120,
+    "existing_liabilities": 0,
+    "location": "Chicago, IL",
+    "expected_outcome": "Rejected"
+  }
+]

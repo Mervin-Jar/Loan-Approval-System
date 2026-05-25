@@ -1,0 +1,32 @@
+{
+  "credit_score": {
+    "excellent": 750,
+    "good": 700,
+    "fair": 650,
+    "poor": 600
+  },
+  "dti_ratio": {
+    "low": 0.30,
+    "medium": 0.43,
+    "high": 0.50
+  },
+  "loan_to_income": {
+    "low": 3.0,
+    "medium": 5.0,
+    "high": 8.0
+  },
+  "income_stability": {
+    "employment_weights": {
+      "salaried": 1.0,
+      "self_employed": 0.7,
+      "contract": 0.6,
+      "unemployed": 0.0,
+      "retired": 0.8
+    }
+  },
+  "decision": {
+    "auto_approve_risk_score_max": 35,
+    "auto_reject_risk_score_min": 70,
+    "min_confidence_for_auto": 0.75
+  }
+}
