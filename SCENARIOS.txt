@@ -1,0 +1,664 @@
+LOAN APPROVAL SYSTEM - THREE SCENARIO WALKTHROUGHS
+=====================================================
+This document walks through exactly what happens in the background
+for three real application profiles from data/sample_applications.json:
+
+  Case 1 -> APPROVED          (APP-000001 | Good Credit Score)
+  Case 2 -> REJECTED          (APP-000005 | Bad Credit Score)
+  Case 3 -> REQUIRES MANUAL   (APP-000003 | Borderline Profile)
+             REVIEW
+
+Each case traces every agent, every MCP tool call, and every computed
+value from submission to final response.
+
+======================================================================
+CASE 1: APPROVED APPLICATION
+Profile: Salaried employee, excellent credit
+======================================================================
+
+Application Input (APP-000001):
+  applicant_id       : APP-000001
+  age                : 35
+  annual_income      : $95,000
+  employment_type    : salaried
+  credit_score       : 760
+  loan_amount        : $220,000
+  loan_tenure_months : 120 (10 years)
+  existing_liabilities: $400/month
+  location           : Austin, TX
+
+----------------------------------------------------------------------
+PARALLEL PHASE: Agent 1 & Agent 2 run simultaneously
+----------------------------------------------------------------------
+
+AGENT 1 — Applicant Profile Agent
+MCP Server spawned: ApplicantDB (stdio subprocess)
+--------------------------------------------------
+
+  Tool 1: get_income_stability(95000, "salaried", 35)
+    employment_weight = 1.0 (salaried is highest weight)
+    base              = min(95000 / 100000, 1.0) * 100 = 95.0
+    score             = 95.0 * 1.0 = 95.0
+    age bonus (28-55) = min(95.0 * 1.05, 100) = 99.75
+    -> income_stability_score = 99.75
+
+  Tool 2: assess_employment_risk("salaried")
+    lookup in EMPLOYMENT_RISK_MAP
+    -> employment_risk = "Low"
+
+  Tool 3: summarize_credit_history(760, 400, 95000)
+    760 >= 750          -> quality = "excellent"
+    monthly_income      = 95000 / 12 = $7,916.67
+    liability_ratio     = 400 / 7916.67 * 100 = 5.1%
+    -> credit_history_summary = "Credit score of 760 indicates excellent
+       credit standing. Existing monthly liabilities represent 5.1%
+       of monthly income."
+
+  Tool 4: check_application_completeness(application_json)
+    All required fields present.
+    loan_amount 220000 < 10 * 95000 (950000) -> OK
+    age 35 >= 18 -> OK
+    -> completeness_flags = [] (no issues)
+
+  Agent 1 Output:
+    income_stability_score : 99.75
+    employment_risk        : "Low"
+    credit_history_summary : "excellent credit standing, 5.1% liability ratio"
+    completeness_flags     : []
+
+
+AGENT 2 — Financial Risk Agent
+MCP Server spawned: RiskRulesDB (stdio subprocess, runs in parallel)
+--------------------------------------------------------------------
+
+  Tool 1: calculate_dti_ratio(400, 95000, 220000, 120)
+    monthly_income       = 95000 / 12     = $7,916.67
+    monthly_loan_payment = 220000 / 120   = $1,833.33
+    total_monthly_debt   = 400 + 1833.33  = $2,233.33
+    dti                  = 2233.33 / 7916.67 = 0.2821
+    -> dti_ratio = 0.2821 (28.2%)
+
+  Tool 2: score_credit_risk(760)
+    760 >= 750 -> level = "Low"
+    -> credit_score_risk_level = "Low"
+
+  Tool 3: assess_loan_amount_risk(220000, 95000)
+    lti = 220000 / 95000 = 2.32
+    2.32 <= 3.0 -> risk = "Low"
+    -> loan_amount_risk = "Low", loan_to_income_ratio = 2.32
+
+  Tool 4: detect_anomalies(35, 95000, 220000, 760, "salaried", 400)
+    unemployed + big loan?           No (salaried)
+    credit < 500 + loan > 200000?   No (760 >= 500)
+    liabilities > 60% monthly income? No (400 vs 4750 threshold)
+    age > 70 + high LTI?             No (age 35)
+    income > 500000 + tiny loan?     No (income 95000)
+    -> anomalies_detected = [] (clean profile)
+
+  Tool 5: generate_risk_reasoning(0.2821, "Low", "Low", [])
+    -> "DTI ratio of 28.2% is acceptable. Credit score risk is Low.
+        Loan amount risk is Low. No anomalies detected."
+
+  Agent 2 Output:
+    dti_ratio              : 0.2821
+    credit_score_risk_level: "Low"
+    loan_amount_risk       : "Low"
+    anomalies_detected     : []
+    risk_reasoning         : (narrative above)
+
+----------------------------------------------------------------------
+SEQUENTIAL PHASE: Agent 3 waits for both Agent 1 & 2 to complete
+----------------------------------------------------------------------
+
+AGENT 3 — Loan Decision Agent
+MCP Server spawned: DecisionSynthesis (stdio subprocess)
+Receives: profile_output + risk_output + original application
+---------------------------------------------------------
+
+  Tool 1: compute_risk_score(99.75, 0.2821, 760, 0)
+    credit_component    = (850 - 760) / 550 * 40 = 90/550 * 40  =  6.55
+    dti_component       = min(0.2821 / 0.6, 1.0) * 30 = 0.470 * 30 = 14.11
+    stability_component = (1 - 99.75 / 100) * 20 = 0.0025 * 20  =  0.05
+    anomaly_component   = min(0 * 5, 10)                         =  0.00
+    risk_score          = 6.55 + 14.11 + 0.05 + 0.00            = 20.70
+    -> overall_risk_score = 20.70
+
+  Tool 2: compute_confidence(20.70, 0.2821, 0)
+    base              = 0.95
+    grey zone 35-70?  No (20.70 is well below 35)    -> no deduction
+    anomaly count > 0? No                             -> no deduction
+    dti in 0.38-0.50? No (0.2821 is below range)     -> no deduction
+    -> confidence_level = 0.95
+
+  Tool 3: classify_application(20.70, 0.95)
+    risk_score <= 35 AND confidence >= 0.75?
+      20.70 <= 35 -> YES
+      0.95 >= 0.75 -> YES
+    -> classification = "Approved"
+
+  Tool 4: extract_decision_factors(760, 0.2821, 99.75, "Low", "Low", [], "Approved")
+    760 >= 750       -> "Excellent credit score (760)"
+    0.2821 <= 0.30   -> "Low debt-to-income ratio (28.2%)"
+    99.75 >= 70      -> "Strong income stability (100/100)"
+    -> key_decision_factors = [
+         "Excellent credit score (760)",
+         "Low debt-to-income ratio (28.2%)",
+         "Strong income stability (100/100)"
+       ]
+    -> explanation = "Application classified as 'Approved'. Key factors:
+       Excellent credit score (760); Low debt-to-income ratio (28.2%);
+       Strong income stability (100/100)."
+
+  Agent 3 Output:
+    classification     : Approved
+    overall_risk_score : 20.70
+    confidence_level   : 0.95
+    key_decision_factors: (3 factors above)
+    explanation        : (narrative above)
+
+----------------------------------------------------------------------
+SEQUENTIAL PHASE: Agent 4 runs after Agent 3
+----------------------------------------------------------------------
+
+AGENT 4 — Compliance & Action Agent
+MCP Server spawned: NotificationSystem (stdio subprocess)
+Receives: decision_output (classification = "Approved")
+---------------------------------------------------------
+
+  Tool 1: send_approval_notification("APP-000001", 220000, explanation)
+    Generates case_id = "CASE-XXXXXXXX" (random UUID prefix)
+    Generates timestamp = UTC ISO string
+    summary = "Loan application APP-000001 has been APPROVED for
+               $220,000.00. Approval rationale: ..."
+    -> notification_sent = True
+
+  Tool 2: generate_case_summary("APP-000001", "Approved", 20.70, 0.95, factors)
+    Generates audit record:
+    "[CASE-XXXXXXXX] Applicant APP-000001 — Decision: Approved |
+     Risk: 20.7/100 | Confidence: 95% | Factors: Excellent credit
+     score (760); Low debt-to-income ratio (28.2%); ..."
+
+  Agent 4 Output:
+    action_taken     : "Approval notification sent"
+    notification_sent: True
+    case_id          : "CASE-XXXXXXXX"
+    timestamp        : "2024-xx-xxTxx:xx:xxZ"
+    summary          : (audit record above)
+
+----------------------------------------------------------------------
+FINAL RESPONSE TO UI
+----------------------------------------------------------------------
+  case_id            : CASE-XXXXXXXX
+  classification     : Approved
+  overall_risk_score : 20.70
+  confidence_level   : 0.95
+  key_decision_factors: [3 positive factors]
+  explanation        : "Application classified as 'Approved'..."
+
+  UI displays: GREEN card with "Approved" decision.
+  No manual override buttons shown.
+
+
+======================================================================
+CASE 2: REJECTED APPLICATION
+Profile: Unemployed, very poor credit score, anomaly detected
+======================================================================
+
+Application Input (APP-000005):
+  applicant_id       : APP-000005
+  age                : 23
+  annual_income      : $22,000
+  employment_type    : unemployed
+  credit_score       : 440
+  loan_amount        : $80,000
+  loan_tenure_months : 120 (10 years)
+  existing_liabilities: $0/month
+  location           : Chicago, IL
+
+----------------------------------------------------------------------
+PARALLEL PHASE: Agent 1 & Agent 2 run simultaneously
+----------------------------------------------------------------------
+
+AGENT 1 — Applicant Profile Agent
+MCP Server spawned: ApplicantDB (stdio subprocess)
+--------------------------------------------------
+
+  Tool 1: get_income_stability(22000, "unemployed", 23)
+    employment_weight = 0.0 (unemployed gets zero weight)
+    base              = min(22000 / 100000, 1.0) * 100 = 22.0
+    score             = 22.0 * 0.0 = 0.0
+    age 23 NOT in prime range 28-55 -> no bonus
+    -> income_stability_score = 0.0
+       (worst possible — no income stability at all)
+
+  Tool 2: assess_employment_risk("unemployed")
+    -> employment_risk = "High"
+
+  Tool 3: summarize_credit_history(440, 0, 22000)
+    440 < 600        -> quality = "very poor"
+    monthly_income   = 22000 / 12 = $1,833.33
+    liability_ratio  = 0 / 1833.33 * 100 = 0.0%
+    -> credit_history_summary = "Credit score of 440 indicates very poor
+       credit standing. Existing monthly liabilities represent 0.0%
+       of monthly income."
+
+  Tool 4: check_application_completeness(application_json)
+    All fields present.
+    loan_amount 80000 < 10 * 22000 (220000) -> OK
+    -> completeness_flags = []
+
+  Agent 1 Output:
+    income_stability_score : 0.0
+    employment_risk        : "High"
+    credit_history_summary : "very poor credit standing"
+    completeness_flags     : []
+
+
+AGENT 2 — Financial Risk Agent
+MCP Server spawned: RiskRulesDB (stdio subprocess, runs in parallel)
+--------------------------------------------------------------------
+
+  Tool 1: calculate_dti_ratio(0, 22000, 80000, 120)
+    monthly_income       = 22000 / 12     = $1,833.33
+    monthly_loan_payment = 80000 / 120    = $666.67
+    total_monthly_debt   = 0 + 666.67     = $666.67
+    dti                  = 666.67 / 1833.33 = 0.3636
+    -> dti_ratio = 0.3636 (36.4%)
+
+  Tool 2: score_credit_risk(440)
+    440 < 650 -> level = "Very High"
+    -> credit_score_risk_level = "Very High"
+
+  Tool 3: assess_loan_amount_risk(80000, 22000)
+    lti = 80000 / 22000 = 3.64
+    3.0 < 3.64 <= 5.0 -> risk = "Medium"
+    -> loan_amount_risk = "Medium", loan_to_income_ratio = 3.64
+
+  Tool 4: detect_anomalies(23, 22000, 80000, 440, "unemployed", 0)
+    unemployed + loan > 50000?           YES! (80000 > 50000)
+      -> "Unemployed applicant requesting substantial loan"
+    credit < 500 + loan > 200000?        No (80000 < 200000)
+    liabilities > 60% monthly income?    No (0 vs 1100 threshold)
+    age > 70 + high LTI?                 No (age 23)
+    income > 500000 + tiny loan?         No
+    -> anomalies_detected = ["Unemployed applicant requesting substantial loan"]
+       anomaly_count = 1
+
+  Tool 5: generate_risk_reasoning(0.3636, "Very High", "Medium", [anomaly])
+    -> "DTI ratio of 36.4% is acceptable. Credit score risk is Very High.
+        Loan amount risk is Medium. Anomalies detected: Unemployed
+        applicant requesting substantial loan."
+
+  Agent 2 Output:
+    dti_ratio              : 0.3636
+    credit_score_risk_level: "Very High"
+    loan_amount_risk       : "Medium"
+    anomalies_detected     : ["Unemployed applicant requesting substantial loan"]
+    risk_reasoning         : (narrative above)
+
+----------------------------------------------------------------------
+SEQUENTIAL PHASE: Agent 3 waits for both Agent 1 & 2 to complete
+----------------------------------------------------------------------
+
+AGENT 3 — Loan Decision Agent
+MCP Server spawned: DecisionSynthesis (stdio subprocess)
+---------------------------------------------------------
+
+  Tool 1: compute_risk_score(0.0, 0.3636, 440, 1)
+    credit_component    = (850 - 440) / 550 * 40 = 410/550 * 40 = 29.82
+    dti_component       = min(0.3636 / 0.6, 1.0) * 30 = 0.606 * 30 = 18.18
+    stability_component = (1 - 0.0 / 100) * 20 = 1.0 * 20        = 20.00
+    anomaly_component   = min(1 * 5, 10)                          =  5.00
+    risk_score          = 29.82 + 18.18 + 20.00 + 5.00           = 73.00
+    -> overall_risk_score = 73.00
+
+  Tool 2: compute_confidence(73.00, 0.3636, 1)
+    base              = 0.95
+    grey zone 35-70?  No (73.0 is above 70)              -> no deduction
+    anomaly count > 0? Yes (count=1): base -= 0.05       -> base = 0.90
+    dti in 0.38-0.50? No (0.3636 is below range)         -> no deduction
+    -> confidence_level = 0.90
+
+  Tool 3: classify_application(73.00, 0.90)
+    risk_score <= 35?  No (73.0)
+    risk_score >= 70 AND confidence >= 0.75?
+      73.00 >= 70  -> YES
+      0.90 >= 0.75 -> YES
+    -> classification = "Rejected"
+
+  Tool 4: extract_decision_factors(440, 0.3636, 0.0, "High", "Medium",
+          ["Unemployed applicant requesting substantial loan"], "Rejected")
+    440 < 650        -> "Below-average credit score (440)"
+    0.3636 > 0.30    -> (no factor — threshold for high DTI is > 0.43)
+    0.0 < 40         -> "Weak income stability (0/100)"
+    employment_risk = "High" -> "High employment risk"
+    loan_amount_risk = "Medium" -> (no factor — only flags High/Very High)
+    anomaly          -> "Anomaly: Unemployed applicant requesting substantial loan"
+    -> key_decision_factors = [
+         "Below-average credit score (440)",
+         "Weak income stability (0/100)",
+         "High employment risk",
+         "Anomaly: Unemployed applicant requesting substantial loan"
+       ]
+    -> explanation = "Application classified as 'Rejected'. Key factors:
+       Below-average credit score (440); Weak income stability (0/100);
+       High employment risk; Anomaly: Unemployed applicant requesting
+       substantial loan."
+
+  Agent 3 Output:
+    classification     : Rejected
+    overall_risk_score : 73.00
+    confidence_level   : 0.90
+    key_decision_factors: (4 factors above)
+    explanation        : (narrative above)
+
+----------------------------------------------------------------------
+SEQUENTIAL PHASE: Agent 4 runs after Agent 3
+----------------------------------------------------------------------
+
+AGENT 4 — Compliance & Action Agent
+MCP Server spawned: NotificationSystem (stdio subprocess)
+Receives: decision_output (classification = "Rejected")
+---------------------------------------------------------
+
+  Tool 1: send_rejection_notification("APP-000005", explanation)
+    Generates case_id = "CASE-XXXXXXXX"
+    Generates timestamp = UTC ISO string
+    summary = "Loan application APP-000005 has been REJECTED.
+               Rejection reason: Application classified as 'Rejected'.
+               Key factors: Below-average credit score (440); ..."
+    -> notification_sent = True
+
+  Tool 2: generate_case_summary("APP-000005", "Rejected", 73.00, 0.90, factors)
+    "[CASE-XXXXXXXX] Applicant APP-000005 — Decision: Rejected |
+     Risk: 73.0/100 | Confidence: 90% | Factors: Below-average credit
+     score (440); Weak income stability (0/100); ..."
+
+  Agent 4 Output:
+    action_taken     : "Rejection notification sent"
+    notification_sent: True
+    case_id          : "CASE-XXXXXXXX"
+    timestamp        : "2024-xx-xxTxx:xx:xxZ"
+    summary          : (audit record above)
+
+----------------------------------------------------------------------
+FINAL RESPONSE TO UI
+----------------------------------------------------------------------
+  case_id            : CASE-XXXXXXXX
+  classification     : Rejected
+  overall_risk_score : 73.00
+  confidence_level   : 0.90
+  key_decision_factors: [4 negative factors]
+  explanation        : "Application classified as 'Rejected'..."
+
+  UI displays: RED card with "Rejected" decision.
+  No manual override buttons shown.
+
+
+======================================================================
+CASE 3: REQUIRES MANUAL REVIEW
+Profile: Self-employed, fair credit, borderline metrics
+======================================================================
+
+Application Input (APP-000003):
+  applicant_id       : APP-000003
+  age                : 42
+  annual_income      : $65,000
+  employment_type    : self_employed
+  credit_score       : 670
+  loan_amount        : $180,000
+  loan_tenure_months : 180 (15 years)
+  existing_liabilities: $900/month
+  location           : Denver, CO
+
+  WHY THIS IS BORDERLINE:
+  Credit score 670 is "fair" — not good enough for easy approval,
+  not bad enough for automatic rejection. Self-employment adds
+  uncertainty. The system lands in the grey zone and cannot make
+  a high-confidence binary decision.
+
+----------------------------------------------------------------------
+PARALLEL PHASE: Agent 1 & Agent 2 run simultaneously
+----------------------------------------------------------------------
+
+AGENT 1 — Applicant Profile Agent
+MCP Server spawned: ApplicantDB (stdio subprocess)
+--------------------------------------------------
+
+  Tool 1: get_income_stability(65000, "self_employed", 42)
+    employment_weight = 0.7 (self_employed has reduced certainty)
+    base              = min(65000 / 100000, 1.0) * 100 = 65.0
+    score             = 65.0 * 0.7 = 45.5
+    age 42 in prime range 28-55 -> score = min(45.5 * 1.05, 100) = 47.78
+    -> income_stability_score = 47.78
+       (moderate — self-employment discounts a decent income)
+
+  Tool 2: assess_employment_risk("self_employed")
+    -> employment_risk = "Medium"
+
+  Tool 3: summarize_credit_history(670, 900, 65000)
+    670 >= 650         -> quality = "fair"
+    monthly_income     = 65000 / 12 = $5,416.67
+    liability_ratio    = 900 / 5416.67 * 100 = 16.6%
+    -> credit_history_summary = "Credit score of 670 indicates fair
+       credit standing. Existing monthly liabilities represent 16.6%
+       of monthly income."
+
+  Tool 4: check_application_completeness(application_json)
+    All required fields present.
+    loan_amount 180000 < 10 * 65000 (650000) -> OK
+    -> completeness_flags = []
+
+  Agent 1 Output:
+    income_stability_score : 47.78
+    employment_risk        : "Medium"
+    credit_history_summary : "fair credit standing, 16.6% liability ratio"
+    completeness_flags     : []
+
+
+AGENT 2 — Financial Risk Agent
+MCP Server spawned: RiskRulesDB (stdio subprocess, runs in parallel)
+--------------------------------------------------------------------
+
+  Tool 1: calculate_dti_ratio(900, 65000, 180000, 180)
+    monthly_income       = 65000 / 12     = $5,416.67
+    monthly_loan_payment = 180000 / 180   = $1,000.00
+    total_monthly_debt   = 900 + 1000     = $1,900.00
+    dti                  = 1900 / 5416.67 = 0.3508
+    -> dti_ratio = 0.3508 (35.1%)
+
+  Tool 2: score_credit_risk(670)
+    670 >= 650 but < 700 -> level = "High"
+    -> credit_score_risk_level = "High"
+
+  Tool 3: assess_loan_amount_risk(180000, 65000)
+    lti = 180000 / 65000 = 2.77
+    2.77 <= 3.0 -> risk = "Low"
+    -> loan_amount_risk = "Low", loan_to_income_ratio = 2.77
+
+  Tool 4: detect_anomalies(42, 65000, 180000, 670, "self_employed", 900)
+    unemployed + big loan?           No (self_employed)
+    credit < 500 + loan > 200000?    No (670 >= 500, loan 180000 < 200000)
+    liabilities > 60% monthly income? No (900 vs 3250 threshold)
+    age > 70?                         No (age 42)
+    income > 500000?                  No
+    -> anomalies_detected = [] (no red flags, but still risky overall)
+
+  Tool 5: generate_risk_reasoning(0.3508, "High", "Low", [])
+    -> "DTI ratio of 35.1% is acceptable. Credit score risk is High.
+        Loan amount risk is Low. No anomalies detected."
+
+  Agent 2 Output:
+    dti_ratio              : 0.3508
+    credit_score_risk_level: "High"
+    loan_amount_risk       : "Low"
+    anomalies_detected     : []
+    risk_reasoning         : (narrative above)
+
+----------------------------------------------------------------------
+SEQUENTIAL PHASE: Agent 3 waits for both Agent 1 & 2 to complete
+----------------------------------------------------------------------
+
+AGENT 3 — Loan Decision Agent
+MCP Server spawned: DecisionSynthesis (stdio subprocess)
+---------------------------------------------------------
+
+  Tool 1: compute_risk_score(47.78, 0.3508, 670, 0)
+    credit_component    = (850 - 670) / 550 * 40 = 180/550 * 40 = 13.09
+    dti_component       = min(0.3508 / 0.6, 1.0) * 30 = 0.585 * 30 = 17.54
+    stability_component = (1 - 47.78 / 100) * 20 = 0.522 * 20    = 10.44
+    anomaly_component   = min(0 * 5, 10)                          =  0.00
+    risk_score          = 13.09 + 17.54 + 10.44 + 0.00           = 41.07
+    -> overall_risk_score = 41.07
+       (sits between 35 and 70 — the grey zone)
+
+  Tool 2: compute_confidence(41.07, 0.3508, 0)
+    base              = 0.95
+    grey zone 35-70?  YES (41.07 falls in 35-70): base -= 0.20   -> 0.75
+    anomaly count > 0? No                                         -> 0.75
+    dti in 0.38-0.50? No (0.3508 is just below 0.38)             -> 0.75
+    -> confidence_level = 0.75
+       (confidence drops to 0.75 — the system is uncertain)
+
+  Tool 3: classify_application(41.07, 0.75)
+    risk_score <= 35 AND confidence >= 0.75?
+      41.07 <= 35 -> NO  (risk too high for approval)
+    risk_score >= 70 AND confidence >= 0.75?
+      41.07 >= 70 -> NO  (risk not high enough for rejection)
+    -> classification = "Requires Manual Review"
+       (neither threshold is met — a human must decide)
+
+  Tool 4: extract_decision_factors(670, 0.3508, 47.78, "Medium", "Low",
+          [], "Requires Manual Review")
+    670 is >= 650 and < 700 -> no factor (only flags >= 750 or < 650)
+    0.3508 not <= 0.30 and not > 0.43 -> no DTI factor
+    47.78 not >= 70 and not < 40 -> no stability factor (it is 40-70)
+    employment_risk = "Medium" -> no flag (only flags "High")
+    loan_amount_risk = "Low"   -> no flag
+    no anomalies
+    -> key_decision_factors = [] or minimal factors
+    -> explanation = "Application classified as 'Requires Manual Review'.
+       Key factors: standard profile."
+       (The profile has no clearly disqualifying OR qualifying features)
+
+  Agent 3 Output:
+    classification     : Requires Manual Review
+    overall_risk_score : 41.07
+    confidence_level   : 0.75
+    key_decision_factors: [] (borderline — no single dominant factor)
+    explanation        : "Application classified as 'Requires Manual Review'.
+                          Key factors: standard profile."
+
+----------------------------------------------------------------------
+SEQUENTIAL PHASE: Agent 4 runs after Agent 3
+----------------------------------------------------------------------
+
+AGENT 4 — Compliance & Action Agent
+MCP Server spawned: NotificationSystem (stdio subprocess)
+Receives: decision_output (classification = "Requires Manual Review")
+---------------------------------------------------------
+
+  Tool 1: send_manual_review_alert("APP-000003", 41.07, explanation)
+    Generates case_id = "CASE-XXXXXXXX"
+    Generates timestamp = UTC ISO string
+    summary = "Loan application APP-000003 flagged for MANUAL REVIEW
+               (risk score: 41.1). Reason: Application classified as
+               'Requires Manual Review'. Key factors: standard profile."
+    -> action_taken = "Manual review alert sent to underwriting team"
+    -> notification_sent = True
+
+  Tool 2: generate_case_summary("APP-000003", "Requires Manual Review",
+          41.07, 0.75, factors)
+    "[CASE-XXXXXXXX] Applicant APP-000003 — Decision: Requires Manual
+     Review | Risk: 41.1/100 | Confidence: 75% | Factors: N/A"
+
+  Agent 4 Output:
+    action_taken     : "Manual review alert sent to underwriting team"
+    notification_sent: True
+    case_id          : "CASE-XXXXXXXX"
+    timestamp        : "2024-xx-xxTxx:xx:xxZ"
+    summary          : (audit record above)
+
+----------------------------------------------------------------------
+FINAL RESPONSE TO UI
+----------------------------------------------------------------------
+  case_id            : CASE-XXXXXXXX
+  classification     : Requires Manual Review
+  overall_risk_score : 41.07
+  confidence_level   : 0.75
+  key_decision_factors: []
+  explanation        : "Application classified as 'Requires Manual Review'..."
+
+  UI displays: YELLOW/ORANGE card with "Requires Manual Review" decision.
+  ** Approve and Reject override buttons ARE shown **
+  A human underwriter can then click:
+    [Approve]  -> manually approves the loan
+    [Reject]   -> manually rejects the loan
+  This human decision is final and overrides the AI decision.
+
+
+======================================================================
+SIDE-BY-SIDE COMPARISON OF ALL THREE CASES
+======================================================================
+
+Metric                    | APPROVED        | REJECTED        | MANUAL REVIEW
+                          | APP-000001      | APP-000005      | APP-000003
+--------------------------|-----------------|-----------------|------------------
+Credit Score              | 760 (Excellent) | 440 (Very Poor) | 670 (Fair)
+Employment Type           | Salaried        | Unemployed      | Self-Employed
+Annual Income             | $95,000         | $22,000         | $65,000
+Loan Amount               | $220,000        | $80,000         | $180,000
+income_stability_score    | 99.75           | 0.00            | 47.78
+dti_ratio                 | 0.2821 (28.2%)  | 0.3636 (36.4%)  | 0.3508 (35.1%)
+credit_score_risk_level   | Low             | Very High       | High
+loan_amount_risk          | Low             | Medium          | Low
+anomalies_detected        | None            | 1 (unemployed)  | None
+--------------------------|-----------------|-----------------|------------------
+credit_component (max 40) | 6.55            | 29.82           | 13.09
+dti_component (max 30)    | 14.11           | 18.18           | 17.54
+stability_component (max 20)| 0.05          | 20.00           | 10.44
+anomaly_component (max 10)| 0.00            | 5.00            | 0.00
+TOTAL RISK SCORE (0-100)  | 20.70           | 73.00           | 41.07
+--------------------------|-----------------|-----------------|------------------
+confidence_level          | 0.95 (95%)      | 0.90 (90%)      | 0.75 (75%)
+Grey Zone (35-70)?        | No (below 35)   | No (above 70)   | Yes (41 in range)
+Confidence Penalty?       | None            | -5% (anomaly)   | -20% (grey zone)
+--------------------------|-----------------|-----------------|------------------
+DECISION                  | APPROVED        | REJECTED        | MANUAL REVIEW
+Decision Rule Applied     | score<=35       | score>=70       | neither threshold
+                          | AND conf>=0.75  | AND conf>=0.75  | was met
+--------------------------|-----------------|-----------------|------------------
+Notification Sent         | Approval        | Rejection       | Manual Review
+                          |                 |                 | Alert to team
+Human Override Available? | No              | No              | YES
+
+
+======================================================================
+WHY EACH DECISION HAPPENED — PLAIN ENGLISH
+======================================================================
+
+APPROVED (APP-000001):
+  A salaried employee with an excellent credit score (760) and a very
+  stable income has almost no risk flags. The loan-to-income ratio is
+  low (2.32x), the DTI is comfortable (28.2%), and no anomalies exist.
+  The composite risk score (20.70) is well under the 35-point approval
+  threshold, and the system is 95% confident — so it approves instantly.
+
+REJECTED (APP-000005):
+  An unemployed applicant with a very poor credit score (440) has
+  virtually every risk indicator in the danger zone. Income stability
+  is 0 (no job = no stability weight), credit quality is the worst
+  bracket, and requesting an $80,000 loan while unemployed triggers
+  an anomaly flag. The composite risk score (73.00) clears the 70-point
+  rejection threshold with 90% confidence — automatic rejection.
+
+REQUIRES MANUAL REVIEW (APP-000003):
+  A self-employed applicant with a fair credit score (670) sits in
+  no-man's-land. The credit score is not bad enough to reject, not
+  good enough to approve. Self-employment reduces income stability
+  weight (0.7 vs 1.0 for salaried). The composite risk score (41.07)
+  falls squarely in the grey zone (35–70), which immediately cuts
+  confidence by 20%, leaving the system at exactly 75% confidence —
+  just at the boundary. Because neither the approval nor rejection
+  rule is triggered, the system escalates to a human underwriter who
+  reviews the full case and makes the final call.

@@ -1,0 +1,299 @@
+LOAN APPROVAL SYSTEM - ARCHITECTURE OVERVIEW
+=============================================
+
+SYSTEM ARCHITECTURE OVERVIEW
+-----------------------------
+
+  User (Streamlit UI :8501)
+          |
+          | HTTP POST
+          v
+  FastAPI (:8000 /loan/apply)
+          |
+          v
+  LangGraph StateGraph (Orchestrator)
+          |               |
+          v               v
+    [Agent 1]        [Agent 2]        <- run IN PARALLEL
+  Applicant Profile  Financial Risk
+          |               |
+          v               v
+             [Agent 3]                <- waits for both
+           Loan Decision
+                  |
+                  v
+             [Agent 4]
+         Compliance & Action
+                  |
+                  v
+           Final Response
+
+
+====================
+STEP-BY-STEP FLOW
+====================
+
+---------------------------------------------------------
+STEP 1: REQUEST ENTRY (api/routes/loan.py)
+---------------------------------------------------------
+The UI posts JSON to POST /loan/apply.
+FastAPI validates the payload against the LoanApplication Pydantic model with validators:
+  - credit score: 300-850
+  - age: 18-90
+  - loan amount: <= $10,000,000
+  - employment_type: salaried, self_employed, contract, unemployed, retired
+  - loan_tenure_months: 6-360
+  - existing_liabilities: >= 0
+
+If valid, it calls run_loan_workflow(application).
+
+
+---------------------------------------------------------
+STEP 2: LANGGRAPH WORKFLOW STARTS
+       (orchestration/runner.py + workflow.py)
+---------------------------------------------------------
+A LangGraph StateGraph is the backbone.
+On app startup (api/main.py lifespan), the graph is compiled once and cached.
+The runner creates an initial LoanWorkflowState (all outputs None)
+and calls: await workflow.ainvoke(initial_state)
+
+Graph edges:
+  START -> applicant_profile_node  --+
+  START -> financial_risk_node     --+--> loan_decision_node -> compliance_node -> END
+
+Agents 1 and 2 run IN PARALLEL (both fire from START simultaneously).
+
+
+---------------------------------------------------------
+STEP 3: AGENT 1 - APPLICANT PROFILE AGENT
+        (agents/applicant_profile_agent.py)
+---------------------------------------------------------
+MCP Server: ApplicantDB (launched as a subprocess via stdio transport)
+
+The agent is a LangGraph ReAct agent backed by Claude (claude-sonnet-4-6, temp=0).
+It calls all 4 tools in sequence:
+
+  Tool                          | What it does
+  ------------------------------|----------------------------------------------
+  get_income_stability          | Computes score 0-100 using employment weights
+                                | (salaried=1.0, unemployed=0.0)
+  assess_employment_risk        | Returns Low/Medium/High based on employment
+  summarize_credit_history      | Narrates credit quality from score + liabilities
+  check_application_completeness| Flags missing/anomalous fields
+
+Output -> ApplicantProfileOutput merged into shared state.
+
+
+---------------------------------------------------------
+STEP 4: AGENT 2 - FINANCIAL RISK AGENT
+        (agents/financial_risk_agent.py)
+---------------------------------------------------------
+MCP Server: RiskRulesDB (separate subprocess, runs in parallel with Agent 1)
+
+Calls 5 tools in order:
+
+  Tool                  | What it does
+  ----------------------|------------------------------------------------------
+  calculate_dti_ratio   | (liabilities + monthly_loan_payment) / monthly_income
+  score_credit_risk     | Low/Medium/High/Very High based on credit score bands
+  assess_loan_amount_risk| Loan-to-income ratio: Low<=3x, Medium<=5x, High<=8x
+  detect_anomalies      | Flags suspicious patterns (e.g., unemployed + high loan)
+  generate_risk_reasoning| Synthesizes a narrative from all metrics
+
+Output -> FinancialRiskOutput merged into shared state.
+
+
+---------------------------------------------------------
+STEP 5: AGENT 3 - LOAN DECISION AGENT
+        (agents/loan_decision_agent.py)
+---------------------------------------------------------
+Waits for both Agent 1 and Agent 2 to finish (LangGraph convergence point).
+MCP Server: DecisionSynthesis
+
+Receives all prior analysis in its user message and calls 4 tools in order:
+
+  Tool                    | Formula / Logic
+  ------------------------|--------------------------------------------------
+  compute_risk_score      | credit(40%) + dti(30%) + stability(20%)
+                          | + anomalies(10%) -> score 0-100
+  compute_confidence      | How certain the model is (0.0-1.0) based on
+                          | score clarity
+  classify_application    | Approved:       score <= 35 AND conf >= 0.75
+                          | Rejected:       score >= 70 AND conf >= 0.75
+                          | Manual Review:  everything else
+  extract_decision_factors| Key factors list + human-readable explanation
+
+Risk Score Formula Breakdown:
+  credit_component    = (850 - credit_score) / 550 * 40
+  dti_component       = min(dti_ratio / 0.6, 1.0) * 30
+  stability_component = (1 - income_stability_score / 100) * 20
+  anomaly_component   = min(anomaly_count * 5, 10)
+  risk_score          = sum of all components
+
+Output -> LoanDecisionOutput merged into state.
+
+
+---------------------------------------------------------
+STEP 6: AGENT 4 - COMPLIANCE & ACTION AGENT
+        (agents/compliance_action_agent.py)
+---------------------------------------------------------
+MCP Server: NotificationSystem
+
+Based on the classification from Agent 3, calls the appropriate
+notification tool, then always calls generate_case_summary:
+
+  Classification  | Tool called
+  ----------------|-------------------------------
+  Approved        | send_approval_notification
+  Rejected        | send_rejection_notification
+  Manual Review   | send_manual_review_alert
+  Always          | generate_case_summary
+
+Generates a CASE-XXXXXXXX ID (UUID-based) and ISO timestamp.
+Output -> ComplianceActionOutput merged into state.
+
+
+---------------------------------------------------------
+STEP 7: HOW MCP SERVERS WORK
+---------------------------------------------------------
+Each MCP server is a separate Python process communicating
+via stdio (stdin/stdout pipes):
+
+  Agent (in FastAPI process)
+      |
+      |  MultiServerMCPClient
+      |  +----------------------------------+
+      |  |  command: sys.executable        |
+      |  |  args: [path/to_server.py]      |
+      |  |  transport: "stdio"             |
+      |  +----------------------------------+
+      |           ^ JSON-RPC over stdin/stdout
+      +---------> MCP Server subprocess
+                  (FastMCP framework)
+                  exposes decorated @mcp.tool() functions
+
+Each agent's run_*_agent() function:
+  1. Opens a MultiServerMCPClient context manager (spawns subprocess)
+  2. Loads the tools from that server
+  3. Creates a ReAct agent: create_react_agent(llm, tools)
+  4. Invokes the agent with the application data
+  5. Parses the final text output as JSON into the output model
+  6. Subprocess is terminated when the context manager exits
+
+MCP Servers and their tools:
+
+  ApplicantDB (mcp_servers/applicant_db_server.py) - 4 tools:
+    - get_income_stability(annual_income, employment_type, age)
+    - assess_employment_risk(employment_type)
+    - summarize_credit_history(credit_score, existing_liabilities, annual_income)
+    - check_application_completeness(application_json)
+
+  RiskRulesDB (mcp_servers/risk_rules_server.py) - 5 tools:
+    - calculate_dti_ratio(existing_liabilities, annual_income, loan_amount, loan_tenure_months)
+    - score_credit_risk(credit_score)
+    - assess_loan_amount_risk(loan_amount, annual_income)
+    - detect_anomalies(age, annual_income, loan_amount, credit_score, employment_type, existing_liabilities)
+    - generate_risk_reasoning(dti_ratio, credit_score_risk_level, loan_amount_risk, anomalies)
+
+  DecisionSynthesis (mcp_servers/decision_synthesis_server.py) - 4 tools:
+    - compute_risk_score(income_stability_score, dti_ratio, credit_score, anomaly_count)
+    - compute_confidence(risk_score, dti_ratio, anomaly_count)
+    - classify_application(risk_score, confidence_level)
+    - extract_decision_factors(credit_score, dti_ratio, income_stability_score,
+                               employment_risk, loan_amount_risk, anomalies, classification)
+
+  NotificationSystem (mcp_servers/notification_server.py) - 4 tools:
+    - send_approval_notification(applicant_id, loan_amount, explanation)
+    - send_rejection_notification(applicant_id, explanation)
+    - send_manual_review_alert(applicant_id, risk_score, explanation)
+    - generate_case_summary(applicant_id, classification, risk_score,
+                            confidence_level, key_factors)
+
+
+---------------------------------------------------------
+STEP 8: STATE SHARING BETWEEN AGENTS
+        (orchestration/graph_state.py)
+---------------------------------------------------------
+Agents don't call each other directly. They all read/write
+a shared LoanWorkflowState dict:
+
+  LoanWorkflowState field  | Access
+  -------------------------|-----------------------------------------------
+  application              | Read by all 4 agents (original input)
+  profile_output           | Written by Agent 1, read by Agent 3
+  risk_output              | Written by Agent 2, read by Agent 3
+  decision_output          | Written by Agent 3, read by Agent 4
+  compliance_output        | Written by Agent 4
+  agent_messages           | Accumulated (operator.add) by all agents
+  error                    | Any agent can set this; subsequent agents skip
+
+Error handling: If any agent throws an exception, it writes to the
+error field. All downstream agents check state.get("error") and
+bail out early.
+
+
+---------------------------------------------------------
+STEP 9: RESPONSE BACK TO UI
+---------------------------------------------------------
+The final state is returned to loan.py, which assembles a
+LoanApplicationResponse containing:
+  - case_id (e.g. CASE-A1B2C3D4)
+  - classification (Approved / Rejected / Requires Manual Review)
+  - overall_risk_score (0-100)
+  - confidence_level (0.0-1.0)
+  - key_decision_factors (list)
+  - explanation (text)
+  - profile_output, risk_output, decision_output, compliance_output
+
+The Streamlit UI displays it with a color-coded result card.
+If the result is "Requires Manual Review", the UI shows
+Approve / Reject override buttons for a human reviewer.
+
+
+====================
+KEY FILE REFERENCE
+====================
+
+  Component               | File                                        | Key Lines
+  ------------------------|---------------------------------------------|----------------
+  Main API App            | api/main.py                                 | 9-12, 15-20, 29-30
+  Loan Route              | api/routes/loan.py                          | 8-35
+  Workflow Builder        | orchestration/workflow.py                   | 61-76, 69-74, 79-86
+  Workflow Runner         | orchestration/runner.py                     | 6-18
+  Graph State             | orchestration/graph_state.py                | 13-20
+  Agent 1 (Profile)       | agents/applicant_profile_agent.py           | 8-24, 27-55
+  Agent 2 (Risk)          | agents/financial_risk_agent.py              | 8-26, 29-60
+  Agent 3 (Decision)      | agents/loan_decision_agent.py               | 12-29, 32-77
+  Agent 4 (Compliance)    | agents/compliance_action_agent.py           | 8-24, 27-63
+  ApplicantDB Server      | mcp_servers/applicant_db_server.py          | 4, 23-92
+  RiskRulesDB Server      | mcp_servers/risk_rules_server.py            | 3, 6-95
+  DecisionSynthesis Server| mcp_servers/decision_synthesis_server.py    | 3, 6-98, 44-50
+  NotificationSystem Server| mcp_servers/notification_server.py         | 5, 16-89, 8-13
+  LoanApplication Input   | models/loan_application.py                  | 14-31
+  Agent Output Models     | models/agent_outputs.py                     | 5-39
+  API Schemas             | models/api_schemas.py                       | -
+  Settings / Config       | config/settings.py                          | -
+  Sample Test Data        | data/sample_applications.json              | 5 test cases
+
+
+====================
+CONFIGURATION
+====================
+
+  Claude model : claude-sonnet-4-6
+  Temperature  : 0 (deterministic responses)
+  API key      : loaded from .env file
+  MCP transport: stdio (subprocess per agent invocation)
+
+
+====================
+SAMPLE TEST CASES (data/sample_applications.json)
+====================
+
+  App ID      | Profile                          | Expected Decision
+  ------------|----------------------------------|---------------------
+  APP-000001  | Salaried, credit 760             | Approved
+  APP-000002  | Contract, credit 575, high loan  | Rejected
+  APP-000003  | Self-employed, credit 670        | Requires Manual Review
+  APP-000004  | Salaried, credit 810, high income| Approved
+  APP-000005  | Unemployed, credit 440           | Rejected
