@@ -2,7 +2,7 @@ import json
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langgraph.prebuilt import create_react_agent
 from models.loan_application import LoanApplication
-from models.agent_outputs import ApplicantProfileOutput, FinancialRiskOutput
+from models.agent_outputs import FinancialRiskOutput
 from agents.base_agent import get_llm, get_mcp_server_config
 
 SYSTEM_PROMPT = """You are the Financial Risk Analysis Agent for a loan approval system.
@@ -26,10 +26,7 @@ After calling all tools, respond with a JSON object containing EXACTLY these key
 """
 
 
-async def run_financial_risk_agent(
-    application: LoanApplication,
-    profile_output: ApplicantProfileOutput,
-) -> FinancialRiskOutput:
+async def run_financial_risk_agent(application: LoanApplication) -> FinancialRiskOutput:
     user_message = f"""Perform financial risk analysis for this application:
 
 Applicant ID: {application.applicant_id}
@@ -40,16 +37,15 @@ Existing Liabilities (monthly): ${application.existing_liabilities:,.2f}
 Credit Score: {application.credit_score}
 Employment Type: {application.employment_type.value}
 Age: {application.age}
-Income Stability Score (from profile agent): {profile_output.income_stability_score}
 
 Call all required tools and return the structured JSON result."""
 
-    async with MultiServerMCPClient(
+    client = MultiServerMCPClient(
         {"RiskRulesDB": get_mcp_server_config("risk_rules_server.py")}
-    ) as client:
-        tools = client.get_tools()
-        agent = create_react_agent(get_llm(), tools, prompt=SYSTEM_PROMPT)
-        result = await agent.ainvoke({"messages": [("human", user_message)]})
+    )
+    tools = await client.get_tools()
+    agent = create_react_agent(get_llm(), tools, prompt=SYSTEM_PROMPT)
+    result = await agent.ainvoke({"messages": [("human", user_message)]})
 
     last_message = result["messages"][-1].content
     if isinstance(last_message, list):

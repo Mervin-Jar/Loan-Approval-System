@@ -57,12 +57,12 @@ Financial Risk Analysis Results:
 
 Call all required tools and return the structured JSON result."""
 
-    async with MultiServerMCPClient(
+    client = MultiServerMCPClient(
         {"DecisionSynthesis": get_mcp_server_config("decision_synthesis_server.py")}
-    ) as client:
-        tools = client.get_tools()
-        agent = create_react_agent(get_llm(), tools, prompt=SYSTEM_PROMPT)
-        result = await agent.ainvoke({"messages": [("human", user_message)]})
+    )
+    tools = await client.get_tools()
+    agent = create_react_agent(get_llm(), tools, prompt=SYSTEM_PROMPT)
+    result = await agent.ainvoke({"messages": [("human", user_message)]})
 
     last_message = result["messages"][-1].content
     if isinstance(last_message, list):

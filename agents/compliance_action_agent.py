@@ -43,12 +43,12 @@ Decision Results:
 Call the appropriate notification tool based on the classification, then call generate_case_summary.
 Return the structured JSON result from the notification tool (case_id, timestamp, summary, etc.)."""
 
-    async with MultiServerMCPClient(
+    client = MultiServerMCPClient(
         {"NotificationSystem": get_mcp_server_config("notification_server.py")}
-    ) as client:
-        tools = client.get_tools()
-        agent = create_react_agent(get_llm(), tools, prompt=SYSTEM_PROMPT)
-        result = await agent.ainvoke({"messages": [("human", user_message)]})
+    )
+    tools = await client.get_tools()
+    agent = create_react_agent(get_llm(), tools, prompt=SYSTEM_PROMPT)
+    result = await agent.ainvoke({"messages": [("human", user_message)]})
 
     last_message = result["messages"][-1].content
     if isinstance(last_message, list):

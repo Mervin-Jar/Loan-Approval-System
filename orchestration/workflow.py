@@ -1,4 +1,4 @@
-from langgraph.graph import StateGraph, END
+from langgraph.graph import StateGraph, START, END
 from orchestration.graph_state import LoanWorkflowState
 from agents.applicant_profile_agent import run_applicant_profile_agent
 from agents.financial_risk_agent import run_financial_risk_agent
@@ -21,7 +21,7 @@ async def financial_risk_node(state: LoanWorkflowState) -> dict:
     if state.get("error"):
         return {}
     try:
-        output = await run_financial_risk_agent(state["application"], state["profile_output"])
+        output = await run_financial_risk_agent(state["application"])
         return {
             "risk_output": output,
             "agent_messages": [f"[FinancialRiskAgent] dti={output.dti_ratio:.2%}, credit_risk={output.credit_score_risk_level}"],
@@ -66,8 +66,9 @@ def build_workflow():
     graph.add_node("loan_decision", loan_decision_node)
     graph.add_node("compliance_action", compliance_action_node)
 
-    graph.set_entry_point("applicant_profile")
-    graph.add_edge("applicant_profile", "financial_risk")
+    graph.add_edge(START, "applicant_profile")
+    graph.add_edge(START, "financial_risk")
+    graph.add_edge("applicant_profile", "loan_decision")
     graph.add_edge("financial_risk", "loan_decision")
     graph.add_edge("loan_decision", "compliance_action")
     graph.add_edge("compliance_action", END)
