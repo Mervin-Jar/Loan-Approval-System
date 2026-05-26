@@ -17,4 +17,4 @@ class LoanWorkflowState(TypedDict):
     decision_output: Optional[LoanDecisionOutput]
     compliance_output: Optional[ComplianceActionOutput]
     agent_messages: Annotated[list[str], operator.add]
-    error: Optional[str]
+    error: Annotated[Optional[str], lambda a, b: a if a is not None else b]
